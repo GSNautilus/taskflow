@@ -309,6 +309,36 @@ const SUPABASE_ANON_KEY = 'sb_publishable_VFsG64zwQqH8JOy9ZnOpDQ_WBjiGs3G';
 const _sbConfigured = SUPABASE_URL !== 'YOUR_SUPABASE_URL' && SUPABASE_ANON_KEY !== 'YOUR_SUPABASE_ANON_KEY';
 const supabase = _sbConfigured ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
 
+/* ── Signed-in user, read from the locally stored session. auth.getUser()
+   made a round trip to the auth server (which queries the database) before
+   every single read and write; the session already carries the user id, and
+   the database checks the token on every request regardless.               */
+async function _sbSessionUser() {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) throw error;
+  return (data && data.session && data.session.user) || null;
+}
+
+/* ── Last value known to be in the cloud, per key, as canonical JSON (sorted
+   keys: Postgres jsonb does not keep JS key order, so plain JSON.stringify
+   would never match). saveSB skips an upload identical to it: the echo of a
+   freshly loaded cloud copy, re-saving an unchanged list, and so on. Scoped
+   to one user id so switching accounts starts empty.                        */
+function _sbCanon(v) {
+  if (Array.isArray(v)) return '[' + v.map(_sbCanon).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().filter(k => v[k] !== undefined)
+      .map(k => JSON.stringify(k) + ':' + _sbCanon(v[k])).join(',') + '}';
+  }
+  return v === undefined ? 'null' : JSON.stringify(v);
+}
+let _sbKnownUid = null;
+let _sbKnown = new Map();
+function _sbKnownFor(uid) {
+  if (uid !== _sbKnownUid) { _sbKnownUid = uid; _sbKnown = new Map(); }
+  return _sbKnown;
+}
+
 /* ── Cloud persistence helpers ──
    loadSB THROWS on real errors (network, paused project, auth failure) so callers
    can distinguish "Supabase unreachable" from "row not in table". Returning a
@@ -318,13 +348,16 @@ const supabase = _sbConfigured ? window.supabase.createClient(SUPABASE_URL, SUPA
    user not signed in).                                                       */
 async function loadSB(key) {
   if (!supabase) return null;
-  const { data: userData, error: authErr } = await supabase.auth.getUser();
-  if (authErr) { const e = new Error('auth.getUser failed: ' + authErr.message); e.sbError = true; throw e; }
-  const user = userData && userData.user;
-  if (!user) return null;
+  let user;
+  try { user = await _sbSessionUser(); }
+  catch (authErr) { const e = new Error('auth session failed: ' + authErr.message); e.sbError = true; throw e; }
+  if (!user) { const e = new Error('loadSB(' + key + ') failed: no signed-in session'); e.sbError = true; throw e; }
   const { data, error } = await supabase.from('user_store').select('value').eq('user_id', user.id).eq('key', key).maybeSingle();
   if (error) { const e = new Error('loadSB(' + key + ') failed: ' + error.message); e.sbError = true; throw e; }
-  return data ? data.value : null;
+  const value = data ? data.value : null;
+  const known = _sbKnownFor(user.id);
+  if (data && !key.startsWith(BACKUP_DATA_PREFIX)) known.set(key, _sbCanon(value)); else known.delete(key);
+  return value;
 }
 
 /* ── Write-failure tracking. saveSB swallows errors and returns false, but
@@ -352,13 +385,17 @@ function resetSBWriteFailures() { _sbWriteFailures = 0; }
 async function saveSB(key, value) {
   if (!supabase) return false;
   try {
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await _sbSessionUser();
     if (!user) return false;
+    const known = _sbKnownFor(user.id);
+    const canon = key.startsWith(BACKUP_DATA_PREFIX) ? null : _sbCanon(value);
+    if (canon !== null && known.get(key) === canon) return true; // cloud already has exactly this
     const { error } = await supabase.from('user_store').upsert(
       { user_id: user.id, key, value, updated_at: new Date().toISOString() },
       { onConflict: 'user_id,key' }
     );
     if (error) throw error;
+    if (canon !== null) known.set(key, canon);
     _onSBWriteOK();
     return true;
   } catch (e) { console.warn('[SB] saveSB error:', e.message); _onSBWriteFail(e); return false; }
@@ -367,8 +404,9 @@ async function saveSB(key, value) {
 async function deleteSB(key) {
   if (!supabase) return false;
   try {
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await _sbSessionUser();
     if (!user) return false;
+    _sbKnownFor(user.id).delete(key);
     const { error } = await supabase.from('user_store').delete().eq('user_id', user.id).eq('key', key);
     if (error) throw error;
     return true;
@@ -396,12 +434,26 @@ function debouncedSaveSB(key, value, delay = 800) {
 const BACKUP_INDEX_KEY = 'taskflow-backup-index';
 const BACKUP_DATA_PREFIX = 'taskflow-backup-';
 const MAX_BACKUPS = 10;
+// The sync re-runs on every tab focus and token refresh; a full snapshot each
+// time rewrote every task and mindmap several times an hour. One per interval.
+const BACKUP_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000;
+let _lastBackupAt = 0; // newest backup this page knows of (ms)
 
 async function createLoginBackup() {
   if (!supabase) return false;
+  if (Date.now() - _lastBackupAt < BACKUP_MIN_INTERVAL_MS) return false;
   try {
-    const { data: { user }, error: authErr } = await supabase.auth.getUser();
-    if (authErr || !user) return false;
+    const user = await _sbSessionUser();
+    if (!user) return false;
+
+    // Cheap check first: the index row says when the newest backup was taken
+    // (on any device), so a recent one skips reading everything below.
+    let index = (await loadSB(BACKUP_INDEX_KEY)) || [];
+    const latestAt = index.length > 0 ? Date.parse(index[0].ts) : 0;
+    if (latestAt && Date.now() - latestAt < BACKUP_MIN_INTERVAL_MS) {
+      _lastBackupAt = latestAt;
+      return false;
+    }
 
     // Gather current cloud state. ANY read failure aborts — we will not write a
     // partial/empty snapshot that could prune real backups out of the index.
@@ -438,13 +490,13 @@ async function createLoginBackup() {
     // is fine here: both inputs come from the same Supabase round-trip flow,
     // so key ordering stays consistent. A false negative (creating an
     // unnecessary backup) is harmless; a false positive is impossible.
-    let index = (await loadSB(BACKUP_INDEX_KEY)) || [];
     if (index.length > 0) {
       const latest = await loadSB(index[0].key);
       if (latest) {
         const sig = s => JSON.stringify({ tasks: s.tasks, cats: s.cats, mainTab: s.mainTab, mmProjects: s.mmProjects, mmNodes: s.mmNodes });
         if (sig(latest) === sig(snapshot)) {
           console.log('[Backup] Skipping snapshot — identical to latest at', index[0].ts);
+          _lastBackupAt = Date.now(); // nothing new to save; check again next interval
           return false;
         }
       }
@@ -453,7 +505,7 @@ async function createLoginBackup() {
     const backupKey = BACKUP_DATA_PREFIX + snapshot.ts;
 
     // Save snapshot
-    await saveSB(backupKey, snapshot);
+    if (!(await saveSB(backupKey, snapshot))) return false; // retry on a later sync
 
     // Update index — keep last MAX_BACKUPS
     index.unshift({ ts: snapshot.ts, key: backupKey, taskCount: (tasks || []).length, projectCount: (mmProjects || []).length });
@@ -463,6 +515,7 @@ async function createLoginBackup() {
       await deleteSB(old.key);
     }
     await saveSB(BACKUP_INDEX_KEY, index);
+    _lastBackupAt = Date.now();
     console.log('[Backup] Login snapshot created:', snapshot.ts);
     return true;
   } catch (e) { console.warn('[Backup] Failed to create backup:', e.message); return false; }
@@ -4640,7 +4693,7 @@ function TaskFlow({ session, onSignOut }){
           {sidebarOpen?(
             <span style={{fontWeight:700,fontSize:22,fontFamily:"'JetBrains Mono',monospace",letterSpacing:-0.5,lineHeight:1,display:'flex',alignItems:'baseline',gap:8}}>
               <span><span style={{background:'linear-gradient(135deg,#e0e4ea,#b0b8c8)',WebkitBackgroundClip:'text',WebkitTextFillColor:'transparent'}}>Task</span><span style={{background:'linear-gradient(135deg,var(--c-accent),#b080e0)',WebkitBackgroundClip:'text',WebkitTextFillColor:'transparent'}}>Flow</span></span>
-              <span style={{fontSize:10,fontWeight:400,color:'var(--c-text-muted-5)',letterSpacing:0}}>v0.2.3.0</span>
+              <span style={{fontSize:10,fontWeight:400,color:'var(--c-text-muted-5)',letterSpacing:0}}>v0.2.4.0</span>
             </span>
           ):(
             <span style={{fontWeight:700,fontSize:18,fontFamily:"'JetBrains Mono',monospace",letterSpacing:-0.5,display:'flex',alignItems:'center',justifyContent:'center',width:34}}>
